@@ -59,8 +59,11 @@ cd image-bridge
 ### 2. Log in to your subscription CLI (one is enough)
 
 ```bash
-agy login                        # Google / Gemini sub (Nano Banana)
-brew install codex && codex login # ChatGPT sub (GPT Image)
+# Google / Gemini sub (Nano Banana) — macOS, Linux & Windows
+agy login
+
+# ChatGPT sub (GPT Image)
+npm install -g @openai/codex && codex login   # Windows, Linux & macOS (or: brew install codex)
 ```
 
 ### 3. Ask your agent for an image
@@ -85,8 +88,10 @@ Your agent automatically invokes the skill and reads the finished PNG back in.
 
 ## Switch subscriptions or use from scripts
 
+Works on macOS/Linux (`bin/image-gen`) and Windows PowerShell (`bin/image-gen.ps1`, no Git Bash required):
+
 ```bash
-# Pick a provider per call
+# Pick a provider per call (macOS / Linux / Git Bash)
 image-gen "a red balloon" /tmp/out.png --provider gemini
 image-gen "a red balloon" /tmp/out.png --provider gpt
 
@@ -95,6 +100,11 @@ image-gen "The mascot from reference 1 waving from a sunny window sill" /tmp/out
 
 # Change the default permanently (one word in the skill's `provider` file)
 echo gemini > <skill-dir>/provider   # or: gpt
+```
+
+```powershell
+# Windows PowerShell (pwsh or Windows PowerShell 5.1)
+pwsh -NoProfile -File <skill-dir>\bin\image-gen.ps1 "a red balloon" "$env:TEMP\out.png" --provider gemini
 ```
 
 ---
