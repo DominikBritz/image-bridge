@@ -1,0 +1,403 @@
+#!/usr/bin/env bash
+# Generate an image via Google Antigravity's Nano Banana (agy CLI, Google/Gemini
+# subscription) or OpenAI's GPT Image (codex CLI, ChatGPT subscription) — no API key.
+#
+# Usage:
+#   image-gen "<prompt>" <output.png> [--provider gemini|gpt] [--size WxH] [--ref <image> ...]
+#
+# Provider selection priority:
+#   1. --provider gemini|gpt
+#   2. IMAGE_PROVIDER environment variable
+#   3. First non-comment line in ../provider (beside bin/)
+#   4. Auto-detect installed CLI (falls back to gpt if both are installed)
+#
+# Works on macOS, Linux, and Windows (Git Bash or WSL).
+
+set -euo pipefail
+
+usage() {
+  cat >&2 <<'EOF'
+usage: image-gen "<prompt>" <output.png> [--provider gemini|gpt] [--size WxH] [--ref <image> ...]
+
+options:
+  --provider <gemini|gpt>   Backend subscription to use (aliases: nano-banana/agy, openai/codex).
+                            Overrides $IMAGE_PROVIDER and ../provider.
+  --size <WxH>              Target size or aspect ratio hint (e.g. 1536x1024).
+  --ref <image>             Reference image (PNG, JPEG or WebP); repeatable.
+  -h, --help                Show this help.
+EOF
+}
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+provider_file="$script_dir/../provider"
+
+normalize_provider() {
+  local raw
+  raw="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  case "$raw" in
+    gemini|nano-banana|nanobanana|agy|google) printf 'gemini' ;;
+    gpt|openai|codex) printf 'gpt' ;;
+    *) return 1 ;;
+  esac
+}
+
+gcd() {
+  local a="$1" b="$2" t
+  while (( b != 0 )); do
+    t=$(( a % b ))
+    a="$b"
+    b="$t"
+  done
+  printf '%d' "$a"
+}
+
+format_size_hint() {
+  local s="$1"
+  if [[ "$s" =~ ^([0-9]+)[xX]([0-9]+)$ ]]; then
+    local w="${BASH_REMATCH[1]}" h="${BASH_REMATCH[2]}" g rw rh orient
+    g="$(gcd "$w" "$h")"
+    rw=$(( w / g ))
+    rh=$(( h / g ))
+    if (( w > h )); then
+      orient="landscape"
+    elif (( h > w )); then
+      orient="portrait"
+    else
+      orient="square"
+    fi
+    printf '%sx%s (%s:%s %s)' "$w" "$h" "$rw" "$rh" "$orient"
+  else
+    printf '%s' "$s"
+  fi
+}
+
+positional=()
+provider=""
+size=""
+refs=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --provider)
+      if [[ $# -lt 2 ]]; then
+        echo "image-gen: --provider needs a value (gemini or gpt)" >&2
+        exit 2
+      fi
+      provider="$2"
+      shift 2
+      ;;
+    --provider=*)
+      provider="${1#--provider=}"
+      shift
+      ;;
+    --size)
+      if [[ $# -lt 2 ]]; then
+        echo "image-gen: --size needs a WxH value" >&2
+        exit 2
+      fi
+      size="$2"
+      shift 2
+      ;;
+    --size=*)
+      size="${1#--size=}"
+      shift
+      ;;
+    --ref)
+      if [[ $# -lt 2 ]]; then
+        echo "image-gen: --ref needs an image path" >&2
+        exit 2
+      fi
+      if [[ ! -f "$2" ]]; then
+        echo "image-gen: reference image not found: $2" >&2
+        exit 2
+      fi
+      refs+=("$(cd "$(dirname "$2")" && pwd)/$(basename "$2")")
+      shift 2
+      ;;
+    --ref=*)
+      ref_val="${1#--ref=}"
+      if [[ ! -f "$ref_val" ]]; then
+        echo "image-gen: reference image not found: $ref_val" >&2
+        exit 2
+      fi
+      refs+=("$(cd "$(dirname "$ref_val")" && pwd)/$(basename "$ref_val")")
+      shift
+      ;;
+    --)
+      shift
+      while [[ $# -gt 0 ]]; do
+        positional+=("$1")
+        shift
+      done
+      ;;
+    -*)
+      echo "image-gen: unknown arg: $1" >&2
+      usage
+      exit 2
+      ;;
+    *)
+      positional+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [[ ${#positional[@]} -ne 2 ]]; then
+  usage
+  exit 2
+fi
+
+prompt="${positional[0]}"
+out="${positional[1]}"
+
+# Resolve provider: CLI flag > $IMAGE_PROVIDER > ../provider > auto-detect.
+if [[ -z "$provider" && -n "${IMAGE_PROVIDER:-}" ]]; then
+  provider="$IMAGE_PROVIDER"
+fi
+if [[ -z "$provider" && -f "$provider_file" ]]; then
+  provider="$(awk '!/^[[:space:]]*(#|$)/ { print; exit }' "$provider_file" || true)"
+fi
+if [[ -z "$provider" ]]; then
+  has_agy=0
+  has_codex=0
+  command -v agy >/dev/null 2>&1 && has_agy=1
+  command -v codex >/dev/null 2>&1 && has_codex=1
+  if [[ $has_agy -eq 1 && $has_codex -eq 0 ]]; then
+    provider="gemini"
+  elif [[ $has_codex -eq 1 ]]; then
+    provider="gpt"
+  else
+    echo "image-gen: neither 'agy' nor 'codex' CLI found on PATH." >&2
+    echo "  Gemini (Nano Banana): install Antigravity CLI ('agy') and run 'agy login'" >&2
+    echo "  GPT Image:            install Codex CLI ('brew install codex') and run 'codex login'" >&2
+    exit 127
+  fi
+fi
+
+if ! normalized_provider="$(normalize_provider "$provider")"; then
+  echo "image-gen: unknown provider '$provider' (expected: gemini or gpt)" >&2
+  exit 2
+fi
+provider="$normalized_provider"
+
+out_dir="$(cd "$(dirname "$out")" 2>/dev/null && pwd)" || {
+  echo "image-gen: output dir does not exist: $(dirname "$out")" >&2
+  exit 2
+}
+out="$out_dir/$(basename "$out")"
+
+copy_as_output() {
+  local src="$1" dst="$2"
+  if [[ "$dst" == *.png ]] && command -v file >/dev/null 2>&1; then
+    local ftype
+    ftype="$(file -b "$src" 2>/dev/null || true)"
+    if [[ "$ftype" != *PNG* ]]; then
+      if command -v sips >/dev/null 2>&1; then
+        sips -s format png "$src" --out "$dst" >/dev/null 2>&1 && return 0
+      elif command -v magick >/dev/null 2>&1; then
+        magick "$src" "$dst" >/dev/null 2>&1 && return 0
+      elif command -v ffmpeg >/dev/null 2>&1; then
+        ffmpeg -y -loglevel error -i "$src" "$dst" && return 0
+      fi
+    fi
+  fi
+  cp "$src" "$dst"
+}
+
+run_gemini() {
+  if ! command -v agy >/dev/null 2>&1; then
+    echo "image-gen: agy CLI not found on PATH. Install Google Antigravity CLI and run 'agy login'." >&2
+    exit 127
+  fi
+
+  local workdir log agy_workdir size_line ref_line full_prompt img i ext staged agy_staged
+  workdir="$(mktemp -d "${TMPDIR:-/tmp}/image-gen.XXXXXX")"
+  log="${workdir}.log"
+
+  agy_workdir="$workdir"
+  if command -v cygpath >/dev/null 2>&1; then
+    agy_workdir="$(cygpath -m "$workdir")"
+  fi
+
+  size_line=""
+  if [[ -n "$size" ]]; then
+    size_line="
+SIZE / ASPECT RATIO: $(format_size_hint "$size")"
+  fi
+
+  ref_line=""
+  if [[ ${#refs[@]} -gt 0 ]]; then
+    ref_line="
+REFERENCES (${#refs[@]} file(s), in order — pass every path below to image-generator as input reference images and follow the PROMPT for what to take from each; do not copy unwanted text or backgrounds):"
+    i=1
+    for ref in "${refs[@]}"; do
+      ext="${ref##*.}"
+      if [[ "$ext" == "$ref" || -z "$ext" ]]; then
+        ext="png"
+      fi
+      staged="$workdir/ref-${i}.${ext}"
+      cp "$ref" "$staged"
+      agy_staged="$staged"
+      if command -v cygpath >/dev/null 2>&1; then
+        agy_staged="$(cygpath -m "$staged")"
+      fi
+      ref_line="${ref_line}
+- Reference ${i}: ${agy_staged}"
+      i=$(( i + 1 ))
+    done
+  fi
+
+  full_prompt="Use your image-generator subagent (TypeName: image-generator, powered by Nano Banana) to generate an image.
+
+PROMPT: ${prompt}${size_line}${ref_line}
+
+Requirements:
+- You MUST invoke the image-generator subagent.
+- Do NOT write a Python script, SVG, HTML, or shell out to curl to fabricate an image.
+- Once image-generator returns the saved image path, copy it to ${agy_workdir}/out.png (do not modify or overwrite any ref-* file).
+- Reply with only the path ${agy_workdir}/out.png, nothing else."
+
+  if ! ( cd "$workdir" && agy --dangerously-skip-permissions --disable-slash-commands --effort low --print-timeout "${IMAGE_BRIDGE_TIMEOUT:-360s}" -p "$full_prompt" ) </dev/null >"$log" 2>&1; then
+    echo "image-gen (gemini): agy failed. Last 30 lines of log:" >&2
+    tail -n 30 "$log" >&2
+    echo "(full log: $log)" >&2
+    exit 1
+  fi
+
+  img=""
+  if [[ -s "$workdir/out.png" ]]; then
+    img="$workdir/out.png"
+  else
+    # Fallback 1: newest non-reference image inside the workdir.
+    local f newest=""
+    shopt -s nullglob
+    for f in "$workdir"/*.png "$workdir"/*.PNG "$workdir"/*.jpg "$workdir"/*.JPG "$workdir"/*.jpeg "$workdir"/*.JPEG "$workdir"/*.webp "$workdir"/*.WEBP; do
+      case "$(basename "$f")" in
+        ref-*) continue ;;
+      esac
+      if [[ -s "$f" ]] && [[ -z "$newest" || "$f" -nt "$newest" ]]; then
+        newest="$f"
+      fi
+    done
+    shopt -u nullglob
+    img="$newest"
+  fi
+
+  if [[ -z "$img" || ! -s "$img" ]]; then
+    # Fallback 2: if image-generator saved outside workdir and agy reported its path (Unix or Windows).
+    local candidate
+    candidate="$(grep -Eo '([A-Za-z]:[/\\][^"'\''[:space:]]+|/[[:alnum:]._/@+-]+)\.(png|jpg|jpeg|webp)' "$log" | grep -Ev '[/\\]ref-[0-9]+\.' | tail -n 1 || true)"
+    if [[ -n "$candidate" ]] && command -v cygpath >/dev/null 2>&1 && [[ "$candidate" =~ ^[A-Za-z]: ]]; then
+      candidate="$(cygpath -u "$candidate")"
+    fi
+    if [[ -n "$candidate" && -s "$candidate" ]]; then
+      img="$candidate"
+    fi
+  fi
+
+  if [[ -z "$img" || ! -s "$img" ]]; then
+    echo "image-gen (gemini): agy finished but produced no image in $workdir. Last 30 lines of log:" >&2
+    tail -n 30 "$log" >&2
+    echo "(full log: $log)" >&2
+    exit 1
+  fi
+
+  copy_as_output "$img" "$out"
+  rm -rf "$workdir" "$log" 2>/dev/null || true
+  echo "$out"
+}
+
+run_gpt() {
+  if ! command -v codex >/dev/null 2>&1; then
+    echo "image-gen: codex CLI not found on PATH. Install it ('brew install codex' or 'npm install -g @openai/codex') and run 'codex login'." >&2
+    exit 127
+  fi
+
+  # codex splits --image values on commas, so such a path would arrive broken.
+  local ref
+  for ref in ${refs[@]+"${refs[@]}"}; do
+    if [[ "$ref" == *,* ]]; then
+      echo "image-gen (gpt): reference image path must not contain a comma: $ref" >&2
+      exit 2
+    fi
+  done
+
+  local workdir log codex_workdir size_line ref_line full_prompt img
+  workdir="$(mktemp -d "${TMPDIR:-/tmp}/image-gen.XXXXXX")"
+  log="${workdir}.log"
+
+  codex_workdir="$workdir"
+  if command -v cygpath >/dev/null 2>&1; then
+    codex_workdir="$(cygpath -m "$workdir")"
+  fi
+
+  size_line=""
+  if [[ -n "$size" ]]; then
+    size_line="
+SIZE: ${size}"
+  fi
+
+  ref_line=""
+  local ref_args=()
+  if [[ ${#refs[@]} -gt 0 ]]; then
+    ref_line="
+REFERENCES: ${#refs[@]} reference image(s) are attached to this message, in the order given. Pass them to the image_generation tool as input images and use them exactly as the PROMPT describes. Do not copy text or lettering from them unless the PROMPT asks for it."
+    for ref in "${refs[@]}"; do
+      if command -v cygpath >/dev/null 2>&1; then
+        ref="$(cygpath -m "$ref")"
+      fi
+      ref_args+=("--image=$ref")
+    done
+    ref_args+=(--)
+  fi
+
+  full_prompt="Use your image_generation tool to create an image.
+
+PROMPT: ${prompt}${size_line}${ref_line}
+
+Requirements:
+- You MUST call the image_generation tool.
+- Do NOT write a Python script, shell out to curl, or fabricate a PNG any other way.
+- After the tool produces the image, save the PNG as out.png in your current working directory. Use the relative path out.png, not an absolute path.
+- Reply with only the file name of the saved PNG, nothing else."
+
+  if ! codex exec --skip-git-repo-check -s workspace-write -C "$codex_workdir" ${ref_args[@]+"${ref_args[@]}"} "$full_prompt" </dev/null >"$log" 2>&1; then
+    echo "image-gen (gpt): codex exec failed. Last 30 lines of log:" >&2
+    tail -n 30 "$log" >&2
+    echo "(full log: $log)" >&2
+    exit 1
+  fi
+
+  img="$workdir/out.png"
+  if [[ ! -s "$img" ]]; then
+    local f newest=""
+    shopt -s nullglob
+    for f in "$workdir"/*.png "$workdir"/*.PNG "$workdir"/*.jpg "$workdir"/*.JPG "$workdir"/*.jpeg "$workdir"/*.JPEG "$workdir"/*.webp "$workdir"/*.WEBP; do
+      if [[ -s "$f" ]] && [[ -z "$newest" || "$f" -nt "$newest" ]]; then
+        newest="$f"
+      fi
+    done
+    shopt -u nullglob
+    img="$newest"
+  fi
+
+  if [[ -z "$img" || ! -s "$img" ]]; then
+    echo "image-gen (gpt): codex finished but produced no PNG in $workdir. Last 30 lines of log:" >&2
+    tail -n 30 "$log" >&2
+    echo "(full log: $log)" >&2
+    exit 1
+  fi
+
+  copy_as_output "$img" "$out"
+  rm -rf "$workdir" "$log" 2>/dev/null || true
+  echo "$out"
+}
+
+case "$provider" in
+  gemini) run_gemini ;;
+  gpt) run_gpt ;;
+esac

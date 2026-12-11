@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Backwards-compatible alias for image-gen.
+set -euo pipefail
+exec "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/image-gen" "$@"
