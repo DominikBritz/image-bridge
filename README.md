@@ -103,7 +103,7 @@ echo gemini > <skill-dir>/provider   # or: gpt
 ```
 
 ```powershell
-# Windows PowerShell (pwsh or Windows PowerShell 5.1)
+# Windows PowerShell
 pwsh -NoProfile -File <skill-dir>\bin\image-gen.ps1 "a red balloon" "$env:TEMP\out.png" --provider gemini
 ```
 
